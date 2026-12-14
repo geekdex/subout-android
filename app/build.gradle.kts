@@ -68,6 +68,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging)
     implementation(libs.gson)
+    implementation(libs.snakeyaml.engine)
 
     // Tools & Storage
     implementation(libs.zxing.core)

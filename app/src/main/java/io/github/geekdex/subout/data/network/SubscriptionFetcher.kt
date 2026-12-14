@@ -14,7 +14,14 @@ class SubscriptionFetcher {
     companion object {
         private const val TAG = "SubscriptionFetcher"
         private const val UA_SING_BOX = "sing-box/1.10.0 subout-android/1.0.0"
-        private const val UA_FALLBACK = "ClashMeta/1.18.0 v2rayN/6.23"
+        private const val UA_V2RAY = "v2rayN/6.23"
+        private const val UA_CLASH = "ClashMeta/1.18.0"
+
+        private val USER_AGENTS = listOf(
+            UA_SING_BOX,
+            UA_V2RAY,
+            UA_CLASH
+        )
     }
 
     private val client = OkHttpClient.Builder()
@@ -52,32 +59,40 @@ class SubscriptionFetcher {
         }
 
     private fun fetchFromUrl(url: String): Result<Pair<List<ProxyNode>, List<String>>> {
-        // Step 1: Try with sing-box User-Agent (returns full sing-box JSON configuration on modern airports)
-        val primaryResult = executeFetch(url, UA_SING_BOX)
-        if (primaryResult.isSuccess) {
-            val content = primaryResult.getOrThrow()
-            val (nodes, skipped) = ProxyParser.parseSubscription(content)
-            if (nodes.isNotEmpty()) {
-                return Result.success(Pair(nodes, skipped))
+        var lastError: Throwable? = null
+        var anyHttpSuccess = false
+        var lastSkippedCount = 0
+
+        for (ua in USER_AGENTS) {
+            val result = executeFetch(url, ua)
+            if (result.isSuccess) {
+                anyHttpSuccess = true
+                val content = result.getOrThrow()
+                val (nodes, skipped) = ProxyParser.parseSubscription(content)
+                if (nodes.isNotEmpty()) {
+                    return Result.success(Pair(nodes, skipped))
+                }
+                lastSkippedCount = skipped.size
+                logWarn("UA ($ua) returned 0 valid nodes (skipped: ${skipped.size}). Trying next UA...")
+            } else {
+                val err = result.exceptionOrNull()
+                if (lastError == null) lastError = err
+                logWarn("UA ($ua) failed: ${err?.message}. Trying next UA...")
             }
-            Log.w(TAG, "Primary UA ($UA_SING_BOX) returned 0 valid nodes. Trying fallback UA...")
-        } else {
-            Log.w(TAG, "Primary UA ($UA_SING_BOX) failed: ${primaryResult.exceptionOrNull()?.message}. Trying fallback UA...")
         }
 
-        // Step 2: Fallback with Clash/v2rayN User-Agent (returns standard Base64 URI lines)
-        val fallbackResult = executeFetch(url, UA_FALLBACK)
-        if (fallbackResult.isSuccess) {
-            val content = fallbackResult.getOrThrow()
-            val (nodes, skipped) = ProxyParser.parseSubscription(content)
-            if (nodes.isNotEmpty()) {
-                return Result.success(Pair(nodes, skipped))
-            }
-            return Result.failure(Exception("未能解析出有效节点 (跳过公告节点数: ${skipped.size})"))
+        if (anyHttpSuccess) {
+            return Result.failure(Exception("未能解析出有效节点 (跳过公告节点数: $lastSkippedCount)"))
         }
+        return Result.failure(lastError ?: Exception("订阅请求失败"))
+    }
 
-        val err = primaryResult.exceptionOrNull() ?: fallbackResult.exceptionOrNull()
-        return Result.failure(err ?: Exception("订阅请求失败"))
+    private fun logWarn(msg: String) {
+        try {
+            Log.w(TAG, msg)
+        } catch (_: Throwable) {
+            // Safe no-op in JVM unit tests where android.util.Log is not mocked
+        }
     }
 
     private fun executeFetch(url: String, userAgent: String): Result<String> {

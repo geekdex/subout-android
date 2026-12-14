@@ -1,5 +1,6 @@
 package io.github.geekdex.subout
 
+import com.google.gson.JsonParser
 import io.github.geekdex.subout.domain.parser.ProxyParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -204,5 +205,250 @@ class ProxyParserTest {
         assertEquals(443, node.serverPort)
         assertTrue(node.rawJson.contains("\"username\":\"user\""))
         assertTrue(node.rawJson.contains("\"password\":\"pass\""))
+    }
+
+    @Test
+    fun testParseVlessWsWithEarlyDataParam() {
+        val line = "vless://349debb7-84f0-4e3c-8df1-b182eb1a2bd5@104.17.113.118:443?security=tls&type=ws&host=office1.example.com&fp=chrome&sni=office1.example.com&path=%2F%3Fed%3D2560#HKG-HK%20%5B104.17.113.118%5D"
+        val node = ProxyParser.parseLine(line)
+        assertNotNull(node)
+        assertEquals("HKG-HK [104.17.113.118]", node!!.tag)
+        assertEquals("vless", node.protocol)
+        assertEquals("104.17.113.118", node.server)
+        assertEquals(443, node.serverPort)
+
+        val json = JsonParser.parseString(node.rawJson).asJsonObject
+        val tls = json.getAsJsonObject("tls")
+        assertTrue(tls.get("enabled").asBoolean)
+        assertEquals("office1.example.com", tls.get("server_name").asString)
+        assertEquals("chrome", tls.getAsJsonObject("utls").get("fingerprint").asString)
+
+        val transport = json.getAsJsonObject("transport")
+        assertEquals("ws", transport.get("type").asString)
+        assertEquals("/", transport.get("path").asString)
+        assertEquals("office1.example.com", transport.getAsJsonObject("headers").get("Host").asString)
+        assertEquals(2560, transport.get("max_early_data").asInt)
+        assertEquals("Sec-WebSocket-Protocol", transport.get("early_data_header_name").asString)
+    }
+
+    @Test
+    fun testParseClashYamlVlessSubscription() {
+        val clashYaml = """
+            port: 7890
+            socks-port: 7891
+            allow-lan: true
+            mode: rule
+            log-level: info
+
+            dns:
+              enable: true
+              nameserver:
+                - 223.5.5.5
+                - 8.8.8.8
+
+            proxies:
+              - name: "剩余流量：100GB"
+                type: vless
+                server: "104.17.113.118"
+                port: 443
+                uuid: "349debb7-84f0-4e3c-8df1-b182eb1a2bd5"
+              - name: "HKG-HK [104.17.113.118]"
+                type: vless
+                server: "104.17.113.118"
+                port: 443
+                uuid: "349debb7-84f0-4e3c-8df1-b182eb1a2bd5"
+                cipher: auto
+                tls: true
+                client-fingerprint: chrome
+                servername: "office1.example.com"
+                network: ws
+                ws-opts:
+                  path: "/?ed=2560"
+                  headers:
+                    Host: "office1.example.com"
+                udp: true
+              - name: "HKG-HK [104.19.151.244]"
+                type: vless
+                server: "104.19.151.244"
+                port: 443
+                uuid: "349debb7-84f0-4e3c-8df1-b182eb1a2bd5"
+                tls: true
+                client-fingerprint: chrome
+                servername: "office1.example.com"
+                network: ws
+                ws-opts:
+                  path: "/"
+                  headers:
+                    Host: "office1.example.com"
+                udp: true
+
+            proxy-groups:
+              - name: "Proxy"
+                type: select
+                proxies:
+                  - "HKG-HK [104.17.113.118]"
+                  - "HKG-HK [104.19.151.244]"
+
+            rules:
+              - MATCH,Proxy
+        """.trimIndent()
+
+        val (nodes, skipped) = ProxyParser.parseSubscription(clashYaml)
+        assertEquals(1, skipped.size)
+        assertEquals("剩余流量：100GB", skipped[0])
+        assertEquals(2, nodes.size)
+
+        val first = nodes[0]
+        assertEquals("HKG-HK [104.17.113.118]", first.tag)
+        assertEquals("vless", first.protocol)
+        assertEquals("104.17.113.118", first.server)
+        assertEquals(443, first.serverPort)
+
+        val firstJson = JsonParser.parseString(first.rawJson).asJsonObject
+        assertEquals("349debb7-84f0-4e3c-8df1-b182eb1a2bd5", firstJson.get("uuid").asString)
+        assertEquals("xudp", firstJson.get("packet_encoding").asString)
+        val tls = firstJson.getAsJsonObject("tls")
+        assertTrue(tls.get("enabled").asBoolean)
+        assertEquals("office1.example.com", tls.get("server_name").asString)
+        assertEquals("chrome", tls.getAsJsonObject("utls").get("fingerprint").asString)
+
+        val transport = firstJson.getAsJsonObject("transport")
+        assertEquals("ws", transport.get("type").asString)
+        assertEquals("/", transport.get("path").asString)
+        assertEquals(2560, transport.get("max_early_data").asInt)
+        assertEquals("Sec-WebSocket-Protocol", transport.get("early_data_header_name").asString)
+        assertEquals("office1.example.com", transport.getAsJsonObject("headers").get("Host").asString)
+
+        val secondJson = JsonParser.parseString(nodes[1].rawJson).asJsonObject
+        assertFalse(secondJson.getAsJsonObject("transport").has("max_early_data"))
+    }
+
+    @Test
+    fun testParseClashYamlMultipleProtocolsAndInlineFlow() {
+        val clashYaml = """
+            proxies:
+              - { name: "SS-Flow", type: ss, server: "ss.example.com", port: 8388, cipher: aes-128-gcm, password: "pw1" }
+              - name: "VLESS-Reality"
+                type: vless
+                server: "reality.example.com"
+                port: 443
+                uuid: "uuid-reality"
+                flow: "xtls-rprx-vision-udp443"
+                tls: true
+                servername: "www.microsoft.com"
+                client-fingerprint: firefox
+                reality-opts:
+                  public-key: "pubkey123"
+                  short-id: "abcd"
+              - name: "VMess-WS"
+                type: vmess
+                server: "vmess.example.com"
+                port: 443
+                uuid: "uuid-vmess"
+                alterId: 0
+                cipher: auto
+                tls: true
+                skip-cert-verify: true
+                network: ws
+                ws-opts:
+                  path: "/vmess"
+                  max-early-data: 2048
+                  early-data-header-name: "Sec-WebSocket-Protocol"
+                  headers:
+                    Host: "cdn.example.com"
+              - name: "Trojan-GRPC"
+                type: trojan
+                server: "trojan.example.com"
+                port: 443
+                password: "tpass"
+                sni: "trojan.example.com"
+                network: grpc
+                grpc-opts:
+                  grpc-service-name: "mygrpc"
+              - name: "Hy2-Node"
+                type: hysteria2
+                server: "hy2.example.com"
+                port: 8443
+                password: "hpass"
+                up: "50 Mbps"
+                down: "200 Mbps"
+                obfs: salamander
+                obfs-password: "opass"
+                sni: "hy2.example.com"
+                skip-cert-verify: true
+              - name: "TUIC-Node"
+                type: tuic
+                server: "tuic.example.com"
+                port: 443
+                uuid: "tuic-uuid"
+                password: "tuic-pass"
+                congestion-controller: bbr
+                alpn: [h3]
+              - name: "AnyTLS-Node"
+                type: anytls
+                server: "any.example.com"
+                port: 443
+                password: "apass"
+                sni: "any.example.com"
+              - name: "Malformed-NoPort"
+                type: vless
+                server: "bad.example.com"
+                uuid: "bad-uuid"
+              - name: "SS-Flow"
+                type: ss
+                server: "ss2.example.com"
+                port: 8388
+                cipher: aes-128-gcm
+                password: "pw2"
+        """.trimIndent()
+
+        val (nodes, skipped) = ProxyParser.parseSubscription(clashYaml)
+        assertTrue(skipped.isEmpty())
+        assertEquals(8, nodes.size)
+
+        // Verify deduplication
+        assertEquals("SS-Flow", nodes[0].tag)
+        assertEquals("SS-Flow-2", nodes[7].tag)
+
+        // Verify VLESS Reality
+        val realityJson = JsonParser.parseString(nodes[1].rawJson).asJsonObject
+        assertEquals("xtls-rprx-vision", realityJson.get("flow").asString)
+        val realityTls = realityJson.getAsJsonObject("tls")
+        assertEquals("pubkey123", realityTls.getAsJsonObject("reality").get("public_key").asString)
+        assertEquals("abcd", realityTls.getAsJsonObject("reality").get("short_id").asString)
+        assertEquals("firefox", realityTls.getAsJsonObject("utls").get("fingerprint").asString)
+
+        // Verify VMess WS + early data
+        val vmessJson = JsonParser.parseString(nodes[2].rawJson).asJsonObject
+        assertTrue(nodes[2].insecure)
+        assertEquals(2048, vmessJson.getAsJsonObject("transport").get("max_early_data").asInt)
+
+        // Verify Trojan gRPC
+        val trojanJson = JsonParser.parseString(nodes[3].rawJson).asJsonObject
+        assertEquals("grpc", trojanJson.getAsJsonObject("transport").get("type").asString)
+        assertEquals("mygrpc", trojanJson.getAsJsonObject("transport").get("service_name").asString)
+
+        // Verify Hysteria2
+        val hy2Json = JsonParser.parseString(nodes[4].rawJson).asJsonObject
+        assertEquals(50, hy2Json.get("up_mbps").asInt)
+        assertEquals(200, hy2Json.get("down_mbps").asInt)
+        assertEquals("salamander", hy2Json.getAsJsonObject("obfs").get("type").asString)
+
+        // Verify TUIC
+        assertEquals("tuic", nodes[5].protocol)
+
+        // Verify AnyTLS
+        assertEquals("anytls", nodes[6].protocol)
+    }
+
+    @Test
+    fun testParseBase64EncodedClashYamlWithBom() {
+        val rawYaml = "\uFEFFproxies:\n  - name: \"B64-YAML-Node\"\n    type: vless\n    server: \"1.2.3.4\"\n    port: 443\n    uuid: \"uuid-b64\"\n    tls: true\n"
+        val encoded = Base64.getEncoder().encodeToString(rawYaml.toByteArray())
+        val (nodes, skipped) = ProxyParser.parseSubscription(encoded)
+        assertTrue(skipped.isEmpty())
+        assertEquals(1, nodes.size)
+        assertEquals("B64-YAML-Node", nodes[0].tag)
+        assertEquals("vless", nodes[0].protocol)
     }
 }

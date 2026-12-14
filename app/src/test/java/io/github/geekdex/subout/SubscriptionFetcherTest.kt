@@ -53,4 +53,28 @@ class SubscriptionFetcherTest {
         val (nodes, _) = result.getOrThrow()
         assertTrue(nodes.size == 2)
     }
+
+    @Test
+    fun testDirectClashYamlContent() = runBlocking {
+        val content = """
+            proxies:
+              - name: "HKG-HK [104.17.113.118]"
+                type: vless
+                server: "104.17.113.118"
+                port: 443
+                uuid: "349debb7-84f0-4e3c-8df1-b182eb1a2bd5"
+                tls: true
+                client-fingerprint: chrome
+                servername: "office1.example.com"
+                network: ws
+                ws-opts:
+                  path: "/?ed=2560"
+                  headers:
+                    Host: "office1.example.com"
+        """.trimIndent()
+        val result = fetcher.fetch(content)
+        assertTrue("Expected Clash YAML fetch to succeed: ${result.exceptionOrNull()?.message}", result.isSuccess)
+        val (nodes, _) = result.getOrThrow()
+        assertTrue(nodes.size == 1)
+    }
 }

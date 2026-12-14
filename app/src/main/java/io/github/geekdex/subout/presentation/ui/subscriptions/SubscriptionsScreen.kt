@@ -155,7 +155,7 @@ fun SubscriptionsScreen(
                     )
                     Text("暂无订阅源", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "支持 HTTP/HTTPS 链接、Base64 或节点明文",
+                        "支持 HTTP/HTTPS 链接、Clash YAML、sing-box JSON、Base64 或节点明文",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.outline
                     )
@@ -420,7 +420,7 @@ fun SubscriptionEditDialog(
                     value = url,
                     onValueChange = { url = it },
                     label = { Text("订阅链接 / 内容") },
-                    placeholder = { Text("HTTP/HTTPS URL 或直接粘贴 Base64/URI") },
+                    placeholder = { Text("HTTP/HTTPS URL 或直接粘贴 Clash/JSON/Base64/URI") },
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth()
                 )

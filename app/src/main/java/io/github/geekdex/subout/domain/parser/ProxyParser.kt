@@ -48,16 +48,18 @@ object ProxyParser {
     }
 
     fun parseSubscription(content: String): Pair<List<ProxyNode>, List<String>> {
-        val trimmed = content.trim()
+        val trimmed = content.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) return Pair(emptyList(), emptyList())
+
+        val decodedOnce by lazy { decodeBase64(trimmed)?.removePrefix("\uFEFF")?.trim() }
 
         // 1. Check if the content is JSON (e.g. sing-box JSON configuration or outbound array)
         val candidateJson = when {
             trimmed.startsWith("{") || trimmed.startsWith("[") -> trimmed
             else -> {
-                val decoded = decodeBase64(trimmed)
-                if (decoded != null && (decoded.trim().startsWith("{") || decoded.trim().startsWith("["))) {
-                    decoded.trim()
+                val decoded = decodedOnce
+                if (decoded != null && (decoded.startsWith("{") || decoded.startsWith("["))) {
+                    decoded
                 } else null
             }
         }
@@ -69,13 +71,40 @@ object ProxyParser {
             }
         }
 
-        // 2. Line-by-line URI parsing
+        // 2. Check if the content is Clash / Mihomo YAML (raw or Base64-encoded)
+        val candidateYaml = when {
+            ClashYamlParser.looksLikeClashYaml(trimmed) -> trimmed
+            else -> {
+                val decoded = decodedOnce
+                if (decoded != null && ClashYamlParser.looksLikeClashYaml(decoded)) {
+                    decoded
+                } else null
+            }
+        }
+
+        if (candidateYaml != null) {
+            val yamlResult = parseClashYaml(candidateYaml)
+            if (yamlResult != null && (yamlResult.first.isNotEmpty() || yamlResult.second.isNotEmpty())) {
+                return deduplicateNodes(yamlResult.first, yamlResult.second)
+            }
+        }
+
+        // 3. Line-by-line URI parsing (Base64-decoded or plain text)
+        val processedContent = decodedOnce ?: trimmed
+        val parsed = parseUriLines(processedContent)
+        if (parsed.first.isEmpty() && parsed.second.isEmpty() && processedContent !== trimmed && trimmed.contains("://")) {
+            val fallbackParsed = parseUriLines(trimmed)
+            return deduplicateNodes(fallbackParsed.first, fallbackParsed.second)
+        }
+
+        return deduplicateNodes(parsed.first, parsed.second)
+    }
+
+    private fun parseUriLines(content: String): Pair<List<ProxyNode>, List<String>> {
         val rawNodes = mutableListOf<ProxyNode>()
         val skipped = mutableListOf<String>()
 
-        val processedContent = decodeBase64(trimmed) ?: trimmed
-
-        for (line in processedContent.lines()) {
+        for (line in content.lines()) {
             val lineTrimmed = line.trim()
             if (lineTrimmed.isEmpty()) continue
 
@@ -87,7 +116,11 @@ object ProxyParser {
             }
         }
 
-        return deduplicateNodes(rawNodes, skipped)
+        return Pair(rawNodes, skipped)
+    }
+
+    fun parseClashYaml(yamlStr: String): Pair<List<ProxyNode>, List<String>>? {
+        return ClashYamlParser.parse(yamlStr)
     }
 
     fun deduplicateNodes(rawNodes: List<ProxyNode>, skipped: List<String>): Pair<List<ProxyNode>, List<String>> {
@@ -305,15 +338,10 @@ object ProxyParser {
             val host = vj.get("host")?.asString ?: ""
 
             val transportObj: JsonObject? = when (net) {
-                "ws" -> JsonObject().apply {
-                    addProperty("type", "ws")
-                    addProperty("path", path)
-                    val headers = JsonObject()
-                    if (host.isNotEmpty()) {
-                        headers.addProperty("Host", host)
-                    }
-                    add("headers", headers)
-                }
+                "ws" -> buildWsTransport(
+                    rawPath = path,
+                    headersMap = if (host.isNotEmpty()) mapOf("Host" to host) else emptyMap()
+                )
                 "grpc" -> JsonObject().apply {
                     addProperty("type", "grpc")
                     addProperty("service_name", if (path != "/") path else "")
@@ -780,17 +808,14 @@ object ProxyParser {
     }
 
     private fun parseTransport(params: Map<String, String>): JsonObject? {
-        val type = params["type"] ?: return null
+        val type = params["type"]?.lowercase() ?: return null
         return when (type) {
-            "ws" -> JsonObject().apply {
-                addProperty("type", "ws")
-                addProperty("path", params["path"] ?: "/")
+            "ws" -> {
                 val host = params["host"] ?: ""
-                val headers = JsonObject()
-                if (host.isNotEmpty()) {
-                    headers.addProperty("Host", host)
-                }
-                add("headers", headers)
+                buildWsTransport(
+                    rawPath = params["path"],
+                    headersMap = if (host.isNotEmpty()) mapOf("Host" to host) else emptyMap()
+                )
             }
             "grpc" -> JsonObject().apply {
                 addProperty("type", "grpc")
@@ -806,11 +831,73 @@ object ProxyParser {
                     add("host", hostArr)
                 }
             }
+            "httpupgrade" -> JsonObject().apply {
+                addProperty("type", "httpupgrade")
+                addProperty("path", params["path"] ?: "/")
+                val host = params["host"] ?: ""
+                if (host.isNotEmpty()) {
+                    addProperty("host", host)
+                }
+            }
             else -> null
         }
     }
 
-    private fun parseMbps(valStr: String?): Int? {
+    internal fun buildWsTransport(
+        rawPath: String?,
+        headersMap: Map<String, String>,
+        explicitMaxEarlyData: Int? = null,
+        explicitEarlyDataHeader: String? = null
+    ): JsonObject {
+        val inputPath = rawPath?.ifEmpty { "/" } ?: "/"
+        var cleanedPath = inputPath
+        var extractedEd: Int? = null
+
+        val qIdx = inputPath.indexOf('?')
+        if (qIdx != -1) {
+            val basePath = inputPath.substring(0, qIdx).ifEmpty { "/" }
+            val queryPart = inputPath.substring(qIdx + 1)
+            val remainingParams = mutableListOf<String>()
+            for (pair in queryPart.split('&')) {
+                if (pair.isEmpty()) continue
+                val parts = pair.split('=', limit = 2)
+                if (parts[0].equals("ed", ignoreCase = true) && parts.size == 2) {
+                    val edVal = parts[1].toIntOrNull()
+                    if (edVal != null && edVal >= 0) {
+                        extractedEd = edVal
+                        continue
+                    }
+                }
+                remainingParams.add(pair)
+            }
+            cleanedPath = if (remainingParams.isEmpty()) {
+                basePath
+            } else {
+                "$basePath?${remainingParams.joinToString("&")}"
+            }
+        }
+
+        val finalMaxEarlyData = explicitMaxEarlyData ?: extractedEd
+
+        return JsonObject().apply {
+            addProperty("type", "ws")
+            addProperty("path", cleanedPath)
+            val headers = JsonObject()
+            for ((k, v) in headersMap) {
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    headers.addProperty(k, v)
+                }
+            }
+            add("headers", headers)
+            if (finalMaxEarlyData != null && finalMaxEarlyData > 0) {
+                addProperty("max_early_data", finalMaxEarlyData)
+                val headerName = explicitEarlyDataHeader?.ifBlank { null } ?: "Sec-WebSocket-Protocol"
+                addProperty("early_data_header_name", headerName)
+            }
+        }
+    }
+
+    internal fun parseMbps(valStr: String?): Int? {
         if (valStr == null) return null
         val num = valStr.takeWhile { it.isDigit() }
         return num.toIntOrNull()
@@ -836,7 +923,7 @@ object ProxyParser {
         }
     }
 
-    private fun isIpAddress(str: String): Boolean {
+    internal fun isIpAddress(str: String): Boolean {
         if (str.isEmpty()) return false
         val parts = str.split('.')
         if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
